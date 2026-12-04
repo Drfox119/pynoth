@@ -55,6 +55,29 @@ The package is architecture `all` and contains only Python/CSS. Runtime dependen
 - `PYNOTH_CACHE_DIR` — album-art/log cache directory (default `~/.cache/pynoth`)
 - `PYNOTH_CSS` — path to an alternate `style.css`
 
+## Looks
+idle:
+
+<img width="203" height="55" alt="idle" src="https://github.com/user-attachments/assets/23a99007-7a8f-4fb3-b094-6c7d21d98d12" />
+
+-------
+With Music on:
+
+<img width="202" height="47" alt="Music on" src="https://github.com/user-attachments/assets/e4e03cc1-4259-4cb3-bee7-e5758f7bfde0" />
+
+-------
+expand on new notifications:
+
+<img width="380" height="179" alt="expand on new notifications" src="https://github.com/user-attachments/assets/2994654f-b511-4b4d-9a47-59c03386aabb" />
+
+------
+
+fits the list of HyperLand:
+
+<img width="457" height="774" alt="list" src="https://github.com/user-attachments/assets/c2884a64-202c-4834-bb54-6ed86d83f6e1" />
+
+
+
 ## License / attribution
 
 Copyright (c) 2026 Drfox119. Licensed under **CC BY-NC 4.0**.
