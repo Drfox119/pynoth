@@ -1,0 +1,95 @@
+/* Dynamic Island - Hyprland layer-shell */
+
+* {
+    font-family: "JetBrainsMono Nerd Font", "Inter", sans-serif;
+    font-weight: 600;
+    font-size: 10.5pt;
+}
+
+.island {
+    background-color: transparent;
+}
+
+.collapsed {
+    background-color: rgba(18, 18, 24, 0.88);
+    border-radius: 999px;
+    border: 1px solid rgba(191, 107, 166, 0.55);
+    padding: 0px 16px 0px 16px;
+    min-height: 38px;
+}
+
+.expanded {
+    background-color: rgba(18, 18, 24, 0.92);
+    border-radius: 22px;
+    border: 1px solid rgba(191, 107, 166, 0.65);
+    padding: 10px 16px 10px 16px;
+}
+
+.clock {
+    color: #fab387;
+    letter-spacing: 1px;
+}
+
+.media-title {
+    color: #cdd6f4;
+    font-size: 10pt;
+}
+
+.media-artist {
+    color: #a6adc8;
+    font-size: 9pt;
+}
+
+.media-btn {
+    background-color: transparent;
+    color: #cdd6f4;
+    border: none;
+    padding: 4px 10px;
+    min-width: 28px;
+    border-radius: 999px;
+}
+
+.media-btn:hover {
+    background-color: rgba(203, 166, 247, 0.18);
+    color: #f5c2e7;
+}
+
+.chip {
+    background-color: transparent;
+    color: #bac2de;
+    font-size: 9.5pt;
+}
+
+button {
+    box-shadow: none;
+}
+
+.notif-dot {
+    color: #a6adc8;
+    font-size: 9pt;
+}
+
+.notif-dot.has-notif {
+    color: #f38ba8;
+}
+
+.notif-card {
+    background-color: rgba(137, 180, 250, 0.12);
+    border-radius: 10px;
+    padding: 6px 8px;
+}
+
+.notif-app {
+    color: #89b4fa;
+    font-size: 8pt;
+}
+
+.notif-title {
+    color: #cdd6f4;
+    font-size: 10pt;
+}
+
+.notif-body {
+    color: #bac2de;
+    font-size: 9pt;
+}

@@ -1,0 +1,43 @@
+pynoth
+======
+
+pynoth is a Dynamic Island / notch for Hyprland. It is a GTK3 layer-shell
+overlay at the top center of the screen. It shows:
+
+- clock and notification count
+- media info and playback controls from any MPRIS player (playerctl)
+- album art cached in ~/.cache/pynoth
+- volume from wpctl
+- notifications from the D-Bus notification monitor / swaync
+
+Getting started
+---------------
+
+Install with:
+
+    sudo apt install ./pynoth_1.0.0-1_all.deb
+
+Then add this line to your Hyprland config:
+
+    source = /usr/share/hyprland/pynoth.conf
+
+That starts pynoth at login and binds Super+Alt+N to restart it. You can
+instead add the two lines from that file manually to your Hyprland config.
+
+Optional weather: set PYNOTH_WEATHER_SCRIPT to a script that prints JSON
+with a "text" field. pynoth does not require it and does not ship one.
+
+Optional art cache override: PYNOTH_CACHE_DIR.
+
+Optional CSS override: PYNOTH_CSS.
+
+License / attribution
+---------------------
+
+Copyright (c) 2026 Drfox119. Licensed CC BY-NC 4.0. You may modify and
+share it for non-commercial purposes with attribution; you may not sell it
+or claim it as your own. See /usr/share/doc/pynoth/copyright for the full
+license.
+
+This license is not DFSG-free and this package is intended for local or
+private distribution, not for Debian/Ubuntu archives.

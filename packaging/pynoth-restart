@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Restart pynoth (the dynamic island notch). Bound to Super+Alt+N.
+set -u
+
+cache_dir="${PYNOTH_CACHE_DIR:-$HOME/.cache/pynoth}"
+log="$cache_dir/pynoth.log"
+mkdir -p "$cache_dir"
+
+# Anchored so a shell whose command line merely mentions island.py is not killed.
+pattern='^/usr/bin/python3 /usr/share/pynoth/island.py$'
+pkill -f "$pattern" 2>/dev/null || true
+for _ in $(seq 1 20); do
+    pgrep -f "$pattern" >/dev/null || break
+    sleep 0.1
+done
+pkill -9 -f "$pattern" 2>/dev/null || true
+
+setsid env GDK_BACKEND=wayland /usr/bin/python3 /usr/share/pynoth/island.py >"$log" 2>&1 < /dev/null &
