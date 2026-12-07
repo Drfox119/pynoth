@@ -54,6 +54,17 @@ from gi.repository import (  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 CSS_PATH = os.environ.get("PYNOTH_CSS", os.path.join(HERE, "style.css"))
 WEATHER_SCRIPT = os.environ.get("PYNOTH_WEATHER_SCRIPT", "")
+SSH_PORT = os.environ.get("PYNOTH_SSH_PORT", "22")
+EYE_SCRIPT = os.environ.get(
+    "PYNOTH_EYE_SCRIPT",
+    os.path.expanduser("~/.config/hypr/scripts/Hyprsunset.sh"),
+)
+EXPANDED_MAX_WIDTH = int(os.environ.get("PYNOTH_EXPANDED_MAX_WIDTH", "920"))
+SETTINGS_PATH = os.path.expanduser(
+    os.environ.get("PYNOTH_SETTINGS", "~/.config/pynoth/settings.json")
+)
+OFFSET_X_MIN, OFFSET_X_MAX = -400, 400
+OFFSET_Y_MIN, OFFSET_Y_MAX = 0, 80
 
 CLOCK_FMT = "%I:%M %p"
 EXPANDED_MIN_WIDTH = 280
@@ -127,6 +138,25 @@ class DynamicIsland:
         self.angle = 0.0
         self.notif_monitor_ready = False
         self.fullscreen_hidden = False
+        self.swaync_open = False
+        self.ssh_connected = False
+        self.ssh_peers = []
+        self.eye_on = False
+        self._apps_signature = None
+        self._app_entries = {}
+        self._apps_name_shown = set()
+        self._desktop_icons = None
+        self._volume_sync = False
+        self._cpu_prev = None
+        self._gpu_busy = False
+        self._settings_sync = False
+        self._save_timer = None
+        self.offset_x, self.offset_y = self._load_offsets()
+
+        # Bluetooth file send (drag & drop)
+        self.send_active = False
+        self.send_files = []
+        self.send_mac = None
 
         self._load_css()
         self._build_ui()
@@ -166,7 +196,20 @@ class DynamicIsland:
         GtkLayerShell.set_exclusive_zone(self.win, -1)
         GtkLayerShell.set_anchor(self.win, GtkLayerShell.Edge.TOP, True)
         GtkLayerShell.set_anchor(self.win, GtkLayerShell.Edge.LEFT, True)
-        GtkLayerShell.set_margin(self.win, GtkLayerShell.Edge.TOP, 3)
+        GtkLayerShell.set_anchor(self.win, GtkLayerShell.Edge.RIGHT, True)
+        GtkLayerShell.set_margin(
+            self.win, GtkLayerShell.Edge.TOP, 3 + self.offset_y
+        )
+        GtkLayerShell.set_margin(
+            self.win,
+            GtkLayerShell.Edge.LEFT,
+            max(0, (self.screen_w - self.cur_w) // 2),
+        )
+        GtkLayerShell.set_margin(
+            self.win,
+            GtkLayerShell.Edge.RIGHT,
+            max(0, (self.screen_w - self.cur_w) // 2),
+        )
         if monitor is not None:
             GtkLayerShell.set_monitor(self.win, monitor)
 
@@ -205,9 +248,18 @@ class DynamicIsland:
         self.collapsed_notif_box.connect("realize", self._pointer_cursor)
         self.collapsed_notif_box.add(self.collapsed_notif)
 
+        self.ssh_dot = Gtk.Label(label="●")
+        self.ssh_dot.get_style_context().add_class("ssh-dot")
+        self.ssh_dot.set_no_show_all(True)
+        self.ssh_dot.hide()
+
+        collapsed_right = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        collapsed_right.pack_start(self.ssh_dot, False, False, 0)
+        collapsed_right.pack_start(self.collapsed_notif_box, False, False, 0)
+
         self.collapsed.pack_start(self.disc_small, False, False, 2)
         self.collapsed.pack_start(self.clock, True, True, 0)
-        self.collapsed.pack_end(self.collapsed_notif_box, False, False, 4)
+        self.collapsed.pack_end(collapsed_right, False, False, 4)
         self.outer.pack_start(self.collapsed, False, False, 0)
 
         # ---- expanded ----
@@ -215,7 +267,34 @@ class DynamicIsland:
         self.expanded_box.set_size_request(EXPANDED_MIN_WIDTH, -1)
         self.expanded_box.get_style_context().add_class("expanded")
 
-        self.media_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        # ---- bluetooth send panel (built first so it sits on top) ----
+        self.send_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+
+        self.send_header = Gtk.Label(label="Send via Bluetooth")
+        self.send_header.get_style_context().add_class("send-header")
+        self.send_header.set_xalign(0)
+        self.send_header.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        self.send_header.set_max_width_chars(34)
+
+        self.send_devices = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+
+        self.send_status_label = Gtk.Label(label="")
+        self.send_status_label.get_style_context().add_class("send-status")
+        self.send_status_label.set_xalign(0)
+        self.send_status_label.set_line_wrap(True)
+        self.send_status_label.set_max_width_chars(36)
+
+        send_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.send_cancel = self._media_button("Cancel", self._on_send_cancel)
+        send_actions.pack_end(self.send_cancel, False, False, 0)
+
+        self.send_box.pack_start(self.send_header, False, False, 0)
+        self.send_box.pack_start(self.send_devices, False, False, 0)
+        self.send_box.pack_start(self.send_status_label, False, False, 0)
+        self.send_box.pack_start(send_actions, False, False, 0)
+        self.expanded_box.pack_start(self.send_box, False, False, 0)
+
+        self.media_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         media_row = self.media_row
         media_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         media_text.set_valign(Gtk.Align.CENTER)
@@ -224,13 +303,13 @@ class DynamicIsland:
         self.media_title.get_style_context().add_class("media-title")
         self.media_title.set_xalign(0)
         self.media_title.set_ellipsize(Pango.EllipsizeMode.END)
-        self.media_title.set_max_width_chars(24)
+        self.media_title.set_max_width_chars(12)
 
         self.media_artist = Gtk.Label(label="")
         self.media_artist.get_style_context().add_class("media-artist")
         self.media_artist.set_xalign(0)
         self.media_artist.set_ellipsize(Pango.EllipsizeMode.END)
-        self.media_artist.set_max_width_chars(24)
+        self.media_artist.set_max_width_chars(12)
 
         media_text.pack_start(self.media_title, False, False, 0)
         media_text.pack_start(self.media_artist, False, False, 0)
@@ -254,6 +333,7 @@ class DynamicIsland:
         media_row.pack_end(controls, False, False, 0)
 
         info_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.info_row = info_row
 
         self.weather_chip = Gtk.Label(label=self.weather_text)
         self.weather_chip.get_style_context().add_class("chip")
@@ -287,9 +367,30 @@ class DynamicIsland:
         self.volume_box.connect("realize", self._pointer_cursor)
         self.volume_box.add(self.volume_chip)
 
-        info_row.pack_start(self.weather_chip, True, True, 0)
-        info_row.pack_end(self.volume_box, False, False, 0)
-        info_row.pack_end(self.notif_chip_box, False, False, 0)
+        self.bt_chip = Gtk.Label(label="󰂯")
+        self.bt_chip.get_style_context().add_class("chip")
+        self.bt_chip.set_tooltip_text("Bluetooth")
+
+        self.bt_box = Gtk.EventBox()
+        self.bt_box.set_visible_window(False)
+        self.bt_box.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        self.bt_box.connect("button-press-event", self._on_bt_click)
+        self.bt_box.set_tooltip_text("Bluetooth")
+        self.bt_box.connect("realize", self._pointer_cursor)
+        self.bt_box.add(self.bt_chip)
+
+        self.ssh_chip = Gtk.Label(label="●")
+        self.ssh_chip.get_style_context().add_class("ssh-dot")
+        self.ssh_chip.set_no_show_all(True)
+        self.ssh_chip.hide()
+
+        notif_group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        notif_group.pack_start(self.ssh_chip, False, False, 0)
+        notif_group.pack_start(self.notif_chip_box, False, False, 0)
+
+        info_row.pack_start(self.weather_chip, False, False, 0)
+        info_row.pack_start(notif_group, False, False, 0)
+        info_row.pack_start(self.bt_box, False, False, 0)
 
         self.notif_icon = Gtk.Image()
         self.notif_icon.set_size_request(26, 26)
@@ -306,13 +407,13 @@ class DynamicIsland:
         self.notif_app.get_style_context().add_class("notif-app")
         self.notif_app.set_xalign(0)
         self.notif_app.set_ellipsize(Pango.EllipsizeMode.END)
-        self.notif_app.set_max_width_chars(34)
+        self.notif_app.set_max_width_chars(24)
 
         self.notif_title = Gtk.Label()
         self.notif_title.get_style_context().add_class("notif-title")
         self.notif_title.set_xalign(0)
         self.notif_title.set_ellipsize(Pango.EllipsizeMode.END)
-        self.notif_title.set_max_width_chars(34)
+        self.notif_title.set_max_width_chars(42)
 
         self.notif_body = Gtk.Label()
         self.notif_body.get_style_context().add_class("notif-body")
@@ -320,18 +421,20 @@ class DynamicIsland:
         self.notif_body.set_line_wrap(True)
         self.notif_body.set_lines(2)
         self.notif_body.set_ellipsize(Pango.EllipsizeMode.END)
-        self.notif_body.set_max_width_chars(36)
+        self.notif_body.set_max_width_chars(32)
 
         notif_text.pack_start(self.notif_app, False, False, 0)
         notif_text.pack_start(self.notif_title, False, False, 0)
         notif_text.pack_start(self.notif_body, False, False, 0)
 
         notif_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        notif_card.set_size_request(400, -1)
         notif_card.get_style_context().add_class("notif-card")
         notif_card.pack_start(self.notif_icon, False, False, 0)
         notif_card.pack_start(notif_text, True, True, 0)
 
         self.notif_box = Gtk.EventBox()
+        self.notif_box.set_halign(Gtk.Align.CENTER)
         self.notif_box.set_visible_window(False)
         self.notif_box.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
         self.notif_box.connect("button-press-event", self._on_notif_click)
@@ -339,15 +442,173 @@ class DynamicIsland:
         self.notif_box.connect("realize", self._pointer_cursor)
         self.notif_box.add(notif_card)
 
+        left_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        left_box.set_valign(Gtk.Align.CENTER)
+
+        self.power_btn = self._media_button(
+            "󰐥", lambda *_: spawn_cmd(["wlogout"])
+        )
+        self.power_btn.set_tooltip_text("Power menu")
+
+        self.gear_btn = self._media_button("󰒓", self._on_gear_click)
+        self.gear_btn.set_tooltip_text("Notch settings")
+
+        volume_adj = Gtk.Adjustment(
+            value=0, lower=0, upper=100, step_increment=1, page_increment=5
+        )
+        self.volume_scale = Gtk.Scale(
+            orientation=Gtk.Orientation.HORIZONTAL, adjustment=volume_adj
+        )
+        self.volume_scale.set_draw_value(False)
+        self.volume_scale.set_size_request(60, -1)
+        self.volume_scale.get_style_context().add_class("volume-slider")
+        self.volume_scale.set_tooltip_text("Volume")
+        self.volume_scale.connect("value-changed", self._on_volume_slider)
+
+        self.eye_btn = self._media_button("󰈈", self._on_eye_click)
+        self.eye_btn.set_tooltip_text("Eye protection")
+
+        left_box.pack_start(self.power_btn, False, False, 0)
+        left_box.pack_start(self.gear_btn, False, False, 0)
+        left_box.pack_start(self.volume_box, False, False, 0)
+        left_box.pack_start(self.volume_scale, False, False, 0)
+        left_box.pack_start(self.eye_btn, False, False, 0)
+
+        right_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        right_box.set_valign(Gtk.Align.CENTER)
+
+        self.apps_btn = Gtk.EventBox()
+        self.apps_btn.set_visible_window(False)
+        self.apps_btn.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        self.apps_btn.set_tooltip_text("Background apps")
+        self.apps_btn.connect("button-press-event", self._on_apps_btn_click)
+        self.apps_btn.connect("realize", self._pointer_cursor)
+        apps_btn_inner = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL, spacing=3
+        )
+        apps_btn_inner.set_valign(Gtk.Align.CENTER)
+        apps_btn_inner.pack_start(self._default_apps_image(), False, False, 0)
+        self.apps_count = Gtk.Label(label="0")
+        self.apps_count.get_style_context().add_class("chip")
+        apps_btn_inner.pack_start(self.apps_count, False, False, 0)
+        self.apps_btn.add(apps_btn_inner)
+
+        self.cpu_chip = Gtk.Label(label="CPU --%")
+        self.cpu_chip.get_style_context().add_class("chip")
+        self.cpu_chip.set_tooltip_text("CPU usage")
+
+        self.gpu_chip = Gtk.Label(label="GPU --%")
+        self.gpu_chip.get_style_context().add_class("chip")
+        self.gpu_chip.set_tooltip_text("GPU usage")
+
+        right_box.pack_start(self.apps_btn, False, False, 0)
+        right_box.pack_start(self.cpu_chip, False, False, 0)
+        right_box.pack_start(self.gpu_chip, False, False, 0)
+
+        self.bar_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.bar_row.pack_start(left_box, False, False, 0)
+        self.bar_row.pack_start(media_row, True, True, 0)
+        self.bar_row.pack_start(info_row, False, False, 0)
+        self.bar_row.pack_start(right_box, False, False, 0)
+
+        self.apps_panel = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL, spacing=4
+        )
+        self.apps_panel.set_no_show_all(True)
+        self.apps_icon_row = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL, spacing=8
+        )
+        self.apps_icon_row.set_halign(Gtk.Align.START)
+        self.apps_panel.pack_start(self.apps_icon_row, False, False, 0)
+        self.apps_panel.hide()
+
+        self.settings_panel = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL, spacing=4
+        )
+        self.settings_panel.set_no_show_all(True)
+        self.settings_row = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL, spacing=6
+        )
+        self.settings_row.set_halign(Gtk.Align.START)
+
+        settings_title = Gtk.Label(label="Position")
+        settings_title.get_style_context().add_class("media-title")
+        self.settings_row.pack_start(settings_title, False, False, 0)
+
+        x_label_head = Gtk.Label(label="X")
+        x_label_head.get_style_context().add_class("chip")
+        self.settings_row.pack_start(x_label_head, False, False, 0)
+
+        offset_x_adj = Gtk.Adjustment(
+            value=self.offset_x,
+            lower=OFFSET_X_MIN,
+            upper=OFFSET_X_MAX,
+            step_increment=1,
+            page_increment=25,
+        )
+        self.offset_x_scale = Gtk.Scale(
+            orientation=Gtk.Orientation.HORIZONTAL, adjustment=offset_x_adj
+        )
+        self.offset_x_scale.set_draw_value(False)
+        self.offset_x_scale.set_size_request(130, -1)
+        self.offset_x_scale.get_style_context().add_class("volume-slider")
+        self.offset_x_scale.set_tooltip_text("X offset from centre")
+        self.offset_x_scale.connect("value-changed", self._on_offset_x)
+        self.settings_row.pack_start(self.offset_x_scale, False, False, 0)
+
+        self.offset_x_label = Gtk.Label(label=f"{self.offset_x}px")
+        self.offset_x_label.get_style_context().add_class("chip")
+        self.offset_x_label.set_size_request(44, -1)
+        self.settings_row.pack_start(self.offset_x_label, False, False, 0)
+
+        y_label_head = Gtk.Label(label="Y")
+        y_label_head.get_style_context().add_class("chip")
+        self.settings_row.pack_start(y_label_head, False, False, 0)
+
+        offset_y_adj = Gtk.Adjustment(
+            value=self.offset_y,
+            lower=OFFSET_Y_MIN,
+            upper=OFFSET_Y_MAX,
+            step_increment=1,
+            page_increment=5,
+        )
+        self.offset_y_scale = Gtk.Scale(
+            orientation=Gtk.Orientation.HORIZONTAL, adjustment=offset_y_adj
+        )
+        self.offset_y_scale.set_draw_value(False)
+        self.offset_y_scale.set_size_request(90, -1)
+        self.offset_y_scale.get_style_context().add_class("volume-slider")
+        self.offset_y_scale.set_tooltip_text("Y offset from top")
+        self.offset_y_scale.connect("value-changed", self._on_offset_y)
+        self.settings_row.pack_start(self.offset_y_scale, False, False, 0)
+
+        self.offset_y_label = Gtk.Label(label=f"{self.offset_y}px")
+        self.offset_y_label.get_style_context().add_class("chip")
+        self.offset_y_label.set_size_request(44, -1)
+        self.settings_row.pack_start(self.offset_y_label, False, False, 0)
+
+        self.offsets_reset_btn = self._media_button(
+            "Reset", self._on_offsets_reset
+        )
+        self.offsets_reset_btn.set_tooltip_text("Reset position to centre")
+        self.settings_row.pack_start(self.offsets_reset_btn, False, False, 0)
+
+        self.settings_panel.pack_start(self.settings_row, False, False, 0)
+        self.settings_panel.hide()
+
+        self.expanded_box.pack_start(self.bar_row, False, False, 0)
+        self.expanded_box.pack_start(self.apps_panel, False, False, 0)
+        self.expanded_box.pack_start(self.settings_panel, False, False, 0)
         self.expanded_box.pack_start(self.notif_box, False, False, 0)
-        self.expanded_box.pack_start(media_row, False, False, 0)
-        self.expanded_box.pack_start(info_row, False, False, 0)
         self.outer.pack_start(self.expanded_box, False, False, 0)
 
         self.win.connect("destroy", Gtk.main_quit)
         self.win.show_all()
         self.notif_box.hide()
+        self.send_box.hide()
         self.expanded_box.hide()
+
+        self._setup_dnd()
 
         GLib.idle_add(self._initial_layout)
 
@@ -360,10 +621,206 @@ class DynamicIsland:
 
     def _media_button(self, glyph, handler):
         btn = Gtk.Button(label=glyph)
+        btn.set_size_request(36, -1)
         btn.set_relief(Gtk.ReliefStyle.NONE)
         btn.get_style_context().add_class("media-btn")
         btn.connect("clicked", handler)
         return btn
+
+    # ------------------------------------------------------ bluetooth send ----
+    def _setup_dnd(self):
+        self.win.drag_dest_set(
+            Gtk.DestDefaults.ALL,
+            [Gtk.TargetEntry.new("text/uri-list", 0, 0)],
+            Gdk.DragAction.COPY,
+        )
+        self.win.connect("drag-motion", self._on_drag_motion)
+        self.win.connect("drag-leave", self._on_drag_leave)
+        self.win.connect("drag-data-received", self._on_drag_data)
+
+    def _on_drag_motion(self, _widget, context, _x, _y, time):
+        if self.fullscreen_hidden:
+            return False
+        Gdk.drag_status(context, Gdk.DragAction.COPY, time)
+        if not self.send_active:
+            self._show_send_panel(hint=True)
+            self._expand()
+        return True
+
+    def _on_drag_leave(self, *_args):
+        if not self.send_files:
+            self._hide_send_panel()
+            self._collapse()
+        return False
+
+    def _on_drag_data(self, _widget, _context, _x, _y, data, _info, _time):
+        try:
+            uris = data.get_uris() or []
+        except Exception:  # noqa: BLE001
+            uris = []
+        files = []
+        for uri in uris:
+            if not uri.startswith("file://"):
+                continue
+            path = urllib.parse.unquote(uri[7:])
+            if os.path.isfile(path):
+                files.append(path)
+        if files:
+            self._begin_send(files)
+        else:
+            self._set_send_status("Only local files can be sent")
+        return True
+
+    def _paired_devices(self):
+        devices = []
+        seen = set()
+        for query in ("Paired", "Bonded", "Trusted", "Connected"):
+            rc, out, _err = run_cmd(["bluetoothctl", "devices", query], timeout=3)
+            if rc != 0:
+                continue
+            for line in out.splitlines():
+                match = re.match(r"Device\s+([0-9A-Fa-f:]{17})\s+(.*)", line)
+                if not match:
+                    continue
+                mac = match.group(1).upper()
+                if mac in seen:
+                    continue
+                seen.add(mac)
+                name = match.group(2).strip() or mac
+                devices.append((name, mac))
+        return devices
+
+    def _clear_send_devices(self):
+        for child in self.send_devices.get_children():
+            self.send_devices.remove(child)
+
+    def _show_send_panel(self, hint=False):
+        self.send_active = True
+        self.notif_box.hide()
+        self.bar_row.hide()
+        self.apps_panel.hide()
+        self.settings_panel.hide()
+        self.media_row.hide()
+        self.info_row.hide()
+        self.send_header.set_text("Drop files to send via Bluetooth")
+        if hint:
+            self._clear_send_devices()
+        self.send_status_label.set_text("")
+        self.send_status_label.hide()
+        self.send_cancel.show()
+        self.send_box.show_all()
+        if hint:
+            self.send_status_label.hide()
+        self._resize_expanded()
+
+    def _hide_send_panel(self):
+        if not self.send_active:
+            return
+        self.send_active = False
+        self.send_files = []
+        self.send_mac = None
+        self.send_box.hide()
+        self._restore_expanded_content()
+
+    def _restore_expanded_content(self):
+        self.bar_row.show()
+        self.info_row.show_all()
+        if self.has_media:
+            self.media_row.show_all()
+        else:
+            self.media_row.hide()
+        if self.dnd or (self.prev_notif or 0) > 0:
+            self.notif_box.show_all()
+
+    def _set_send_status(self, text):
+        self.send_status_label.set_text(text)
+        self.send_status_label.set_visible(bool(text))
+        self._resize_expanded()
+
+    def _begin_send(self, files):
+        self.send_files = files
+        if len(files) == 1:
+            title = os.path.basename(files[0])
+        else:
+            title = f"{len(files)} files"
+        self.send_header.set_text(title)
+        self._clear_send_devices()
+        self.send_status_label.set_text("Choose a device")
+        self.send_status_label.show()
+
+        devices = self._paired_devices()
+        if not devices:
+            label = Gtk.Label(label="No paired devices")
+            label.get_style_context().add_class("send-status")
+            label.set_xalign(0)
+            self.send_devices.pack_start(label, False, False, 0)
+            open_btn = self._media_button(
+                "Open Bluetooth settings", self._on_open_bt_settings
+            )
+            self.send_devices.pack_start(open_btn, False, False, 0)
+        else:
+            for name, mac in devices:
+                btn = Gtk.Button(label=f"{name}  ·  {mac}")
+                btn.set_relief(Gtk.ReliefStyle.NONE)
+                btn.get_style_context().add_class("send-device")
+                btn.connect(
+                    "clicked",
+                    lambda _b, m=mac, n=name: self._send_to(m, n),
+                )
+                self.send_devices.pack_start(btn, False, False, 0)
+
+        self.send_devices.show_all()
+        self._show_send_panel()
+        self.send_header.set_text(title)
+        self._set_send_status("Choose a device")
+        self._resize_expanded()
+
+    def _on_open_bt_settings(self, *_args):
+        spawn_cmd(["blueman-manager"])
+        self._hide_send_panel()
+        self._collapse()
+
+    def _on_send_cancel(self, *_args):
+        self._hide_send_panel()
+        self._collapse()
+
+    def _send_to(self, mac, name):
+        self.send_mac = mac
+        self._clear_send_devices()
+        self.send_header.set_text(f"Sending to {name}")
+        self._set_send_status("Sending…")
+        files = list(self.send_files)
+
+        def work():
+            rc, _out, err = run_cmd(
+                ["blueman-sendto", "-d", mac, *files], timeout=1800
+            )
+            GLib.idle_add(self._send_done, rc, err)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _send_done(self, rc, err):
+        if rc == 0:
+            self._set_send_status("Sent")
+        else:
+            message = "Send failed"
+            if err:
+                message = "Send failed: " + err.splitlines()[-1][:60]
+            self._set_send_status(message)
+        self.auto_timer = GLib.timeout_add(FLASH_MS, self._send_finished)
+        return False
+
+    def _send_finished(self):
+        self.auto_timer = None
+        self._hide_send_panel()
+        self._collapse()
+        return False
+
+    def _resize_expanded(self):
+        if self.expanded:
+            tw, th = self._target_size(expanded=True)
+            self._animate_to(tw, th)
+
 
     # ------------------------------------------------------------- disc ----
     def _make_disc(self, size):
@@ -483,7 +940,10 @@ class DynamicIsland:
         self._refresh_clock()
         self._poll_media()
         self._poll_volume()
+        self._poll_bluetooth()
         self._poll_notifications()
+        self._poll_ssh()
+        self._poll_stats()
         self._start_weather_thread()
         self._start_notif_monitor()
         self._watch_fullscreen()
@@ -491,6 +951,8 @@ class DynamicIsland:
         GLib.timeout_add_seconds(1, self._tick)
         GLib.timeout_add(300, self._watch_fullscreen)
         GLib.timeout_add_seconds(1, self._poll_notifications)
+        GLib.timeout_add_seconds(2, self._poll_stats)
+        GLib.timeout_add_seconds(8, self._poll_bluetooth)
         GLib.timeout_add(1500, self._media_loop)
         GLib.timeout_add_seconds(900, self._start_weather_thread)
         GLib.timeout_add(20, self._spin_tick)
@@ -503,22 +965,112 @@ class DynamicIsland:
 
     def _target_size(self, expanded):
         widget = self.expanded_box if expanded else self.collapsed
-        w, h = self._natural_size(widget)
+        if expanded and not widget.get_visible():
+            widget.show()
+            w, h = self._natural_size(widget)
+            widget.hide()
+        else:
+            w, h = self._natural_size(widget)
         if not expanded:
             w = max(w, 140)
             h = max(h, PILL_H)
         else:
             w = max(w, EXPANDED_MIN_WIDTH)
+            if EXPANDED_MAX_WIDTH > 0:
+                w = min(w, EXPANDED_MAX_WIDTH)
         # small safety margin around the measured content
         return int(w + 8), int(h + 4)
+
+    def _clamp_offsets(self, x, y):
+        return (
+            max(OFFSET_X_MIN, min(OFFSET_X_MAX, int(x))),
+            max(OFFSET_Y_MIN, min(OFFSET_Y_MAX, int(y))),
+        )
+
+    def _load_offsets(self):
+        def env_int(name):
+            try:
+                return int(os.environ.get(name, "0"))
+            except ValueError:
+                return 0
+
+        x = env_int("PYNOTH_OFFSET_X")
+        y = env_int("PYNOTH_OFFSET_Y")
+        try:
+            with open(SETTINGS_PATH) as fh:
+                data = json.load(fh)
+            x = int(data.get("offset_x", x))
+            y = int(data.get("offset_y", y))
+        except Exception:
+            pass
+        return self._clamp_offsets(x, y)
+
+    def _save_settings(self):
+        self._save_timer = None
+        try:
+            os.makedirs(os.path.dirname(SETTINGS_PATH), exist_ok=True)
+            with open(SETTINGS_PATH, "w") as fh:
+                json.dump(
+                    {"offset_x": self.offset_x, "offset_y": self.offset_y}, fh
+                )
+        except OSError:
+            pass
+        return False
+
+    def _schedule_save_settings(self):
+        if self._save_timer is not None:
+            GLib.source_remove(self._save_timer)
+        self._save_timer = GLib.timeout_add(400, self._save_settings)
+
+    def _on_gear_click(self, *_args):
+        if self.settings_panel.get_visible():
+            self.settings_panel.hide()
+        else:
+            self.settings_panel.show()
+            self.settings_row.show_all()
+        GLib.idle_add(self._resize_expanded)
+
+    def _on_offset_x(self, _scale):
+        if self._settings_sync:
+            return
+        self.offset_x = int(round(self.offset_x_scale.get_value()))
+        self.offset_x_label.set_text(f"{self.offset_x}px")
+        self._apply_size(self.cur_w, self.cur_h)
+        self._schedule_save_settings()
+
+    def _on_offset_y(self, _scale):
+        if self._settings_sync:
+            return
+        self.offset_y = int(round(self.offset_y_scale.get_value()))
+        self.offset_y_label.set_text(f"{self.offset_y}px")
+        self._apply_size(self.cur_w, self.cur_h)
+        self._schedule_save_settings()
+
+    def _on_offsets_reset(self, *_args):
+        self._settings_sync = True
+        self.offset_x_scale.set_value(0)
+        self.offset_y_scale.set_value(0)
+        self._settings_sync = False
+        self.offset_x = 0
+        self.offset_y = 0
+        self.offset_x_label.set_text("0px")
+        self.offset_y_label.set_text("0px")
+        self._apply_size(self.cur_w, self.cur_h)
+        self._save_settings()
 
     def _apply_size(self, w, h):
         w = max(int(w), 1)
         h = max(int(h), 1)
         self.cur_w, self.cur_h = w, h
         self.win.resize(w, h)
-        left = max(0, (self.screen_w - w) // 2)
+        left = (self.screen_w - w) // 2 + self.offset_x
+        left = max(0, min(left, max(0, self.screen_w - w)))
+        right = max(0, self.screen_w - left - w)
         GtkLayerShell.set_margin(self.win, GtkLayerShell.Edge.LEFT, left)
+        GtkLayerShell.set_margin(self.win, GtkLayerShell.Edge.RIGHT, right)
+        GtkLayerShell.set_margin(
+            self.win, GtkLayerShell.Edge.TOP, 3 + self.offset_y
+        )
 
     def _animate_to(self, tw, th, done=None):
         if self.anim_timer is not None:
@@ -544,12 +1096,34 @@ class DynamicIsland:
     # ----------------------------------------------------------- fullscreen ----
     def _watch_fullscreen(self):
         rc, out, _err = run_cmd(["hyprctl", "-j", "activeworkspace"], timeout=1.5)
+        hidden = self.fullscreen_hidden
         if rc == 0 and out:
             try:
                 hidden = bool(json.loads(out).get("hasfullscreen", False))
             except (ValueError, TypeError):
                 hidden = self.fullscreen_hidden
-            self._set_fullscreen_hidden(hidden)
+        rc2, out2, _err2 = run_cmd(["hyprctl", "layers"], timeout=1.0)
+        was_open = self.swaync_open
+        if rc2 == 0 and out2:
+            self.swaync_open = (
+                "swaync-control-center" in out2
+                or "swaync-notification-window" in out2
+            )
+        if self.swaync_open:
+            hidden = False
+        self._set_fullscreen_hidden(hidden)
+        if (
+            was_open
+            and not self.swaync_open
+            and self.expanded
+            and not self.hovering
+            and not self.send_active
+            and self.auto_timer is None
+        ):
+            self._collapse()
+        elif self.swaync_open and not self.expanded and not self.fullscreen_hidden:
+            self._cancel_auto()
+            self._expand()
         return True
 
     def _set_fullscreen_hidden(self, hidden):
@@ -596,6 +1170,11 @@ class DynamicIsland:
         if not self.expanded:
             return
         self.expanded = False
+        self.apps_panel.hide()
+        self.settings_panel.hide()
+        self._apps_name_shown = set()
+        for entry in self._app_entries.values():
+            entry["name"].hide()
         self.expanded_box.hide()
         self.collapsed.show()
         tw, th = self._target_size(expanded=False)
@@ -612,6 +1191,8 @@ class DynamicIsland:
 
     def _auto_collapse(self):
         self.auto_timer = None
+        if self.send_active or self.swaync_open:
+            return False
         self._collapse()
         return False
 
@@ -640,7 +1221,7 @@ class DynamicIsland:
 
     def _hover_collapse(self):
         self.hover_timer = None
-        if not self.hovering:
+        if not self.hovering and not self.send_active and not self.swaync_open:
             self._collapse()
         return False
 
@@ -687,13 +1268,83 @@ class DynamicIsland:
         GLib.timeout_add(120, self._refresh_volume)
         return True
 
+    def _on_bt_click(self, _widget, event):
+        if event.button != 1:
+            return False
+        if not self._bt_powered():
+            spawn_cmd(["bluetoothctl", "power", "on"])
+            GLib.timeout_add(300, self._refresh_bt)
+        else:
+            spawn_cmd(["blueman-manager"])
+        return True
+
     def _refresh_volume(self):
         self._poll_volume()
+        return False
+
+    def _bt_powered(self):
+        rc, out, _err = run_cmd(["bluetoothctl", "show"], timeout=1.0)
+        return rc == 0 and bool(re.search(r"Powered:\s+yes\b", out))
+
+    def _poll_bluetooth(self):
+        rc, out, _err = run_cmd(["bluetoothctl", "show"], timeout=1.0)
+        if rc != 0 or "Powered:" not in out:
+            icon = "󰂲"
+            tip = "Bluetooth unavailable"
+        elif "Powered: yes" in out:
+            connected = (
+                run_cmd(["bluetoothctl", "devices", "Connected"], timeout=1.0)[1]
+                .strip()
+            )
+            icon = "󰂱" if connected else "󰂯"
+            tip = "Bluetooth connected" if connected else "Bluetooth on"
+        else:
+            icon = "󰂲"
+            tip = "Bluetooth off"
+        self.bt_chip.set_text(icon)
+        self.bt_chip.set_tooltip_text(tip)
+        self.bt_box.set_tooltip_text(tip)
+        return True
+
+    def _refresh_bt(self):
+        self._poll_bluetooth()
         return False
 
     # ---------------------------------------------------------------- data ----
     def _tick(self):
         self._refresh_clock()
+        self._poll_ssh()
+        return True
+
+    def _poll_ssh(self):
+        rc, out, _err = run_cmd(
+            ["ss", "-Htn", "state", "established", f"( sport = :{SSH_PORT} )"],
+            timeout=1.0,
+        )
+        peers = []
+        if rc == 0 and out:
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 4:
+                    peers.append(parts[-1])
+        connected = bool(peers)
+        if connected:
+            tip = "SSH connected · " + ", ".join(peers[:3])
+            if len(peers) > 3:
+                tip += f" +{len(peers) - 3} more"
+        else:
+            tip = "No SSH connections"
+        changed = connected != self.ssh_connected or peers != self.ssh_peers
+        self.ssh_connected = connected
+        self.ssh_peers = peers
+        for widget in (self.ssh_dot, self.ssh_chip):
+            widget.set_tooltip_text(tip)
+            widget.set_visible(connected)
+        if changed:
+            if self.expanded:
+                GLib.idle_add(self._resize_expanded)
+            else:
+                GLib.idle_add(self._resize_collapsed)
         return True
 
     def _refresh_clock(self):
@@ -727,15 +1378,24 @@ class DynamicIsland:
 
         was_visible = self.disc_small.get_visible()
         if title:
-            self.media_title.set_text(title)
-            self.media_artist.set_text(artist or "Unknown artist")
-            self.media_row.show()
+            self.media_title.set_text(
+                title if len(title) <= 12 else title[:11] + "…"
+            )
+            artist_text = artist or "Unknown artist"
+            self.media_artist.set_text(
+                artist_text
+                if len(artist_text) <= 12
+                else artist_text[:11] + "…"
+            )
+            if not self.send_active:
+                self.media_row.show()
             self.disc_small.show()
             self.disc_big.show()
         else:
             self.media_title.set_text("No media")
             self.media_artist.set_text("")
-            self.media_row.hide()
+            if not self.send_active:
+                self.media_row.hide()
             self.disc_small.hide()
             self.disc_big.hide()
             self.media_status = "Stopped"
@@ -757,6 +1417,488 @@ class DynamicIsland:
         # Media changes never expand the island; only new notifications do.
         self.prev_media = (status, artist, title, art_url)
 
+    def _on_volume_slider(self, _scale):
+        if self._volume_sync:
+            return
+        value = int(round(self.volume_scale.get_value()))
+        spawn_cmd(
+            [
+                "wpctl",
+                "set-volume",
+                "-l",
+                "1.0",
+                "@DEFAULT_AUDIO_SINK@",
+                f"{value}%",
+            ]
+        )
+
+    def _on_eye_click(self, *_args):
+        if os.path.exists(EYE_SCRIPT):
+            spawn_cmd([EYE_SCRIPT, "toggle"])
+        elif self.eye_on:
+            spawn_cmd(
+                [
+                    "bash",
+                    "-c",
+                    "hyprsunset -i >/dev/null 2>&1 & sleep 0.3; pkill -x hyprsunset",
+                ]
+            )
+        else:
+            spawn_cmd(["hyprsunset", "-t", "4500"])
+        GLib.timeout_add(400, self._refresh_eye)
+
+    def _refresh_eye(self):
+        self._poll_eye()
+        return False
+
+    def _read_text(self, path):
+        try:
+            with open(path) as fh:
+                return fh.read().strip()
+        except OSError:
+            return ""
+
+    def _poll_stats(self):
+        self._poll_cpu()
+        self._poll_apps()
+        self._poll_eye()
+        self._poll_gpu_async()
+        return True
+
+    def _poll_cpu(self):
+        current = None
+        for line in self._read_text("/proc/stat").splitlines():
+            if line.startswith("cpu "):
+                try:
+                    values = [int(x) for x in line.split()[1:]]
+                except ValueError:
+                    return
+                if len(values) >= 5:
+                    current = (sum(values), sum(values) - values[3] - values[4])
+                break
+        if current is None:
+            return
+        pct_text = "--%"
+        if self._cpu_prev is not None:
+            d_total = current[0] - self._cpu_prev[0]
+            d_busy = current[1] - self._cpu_prev[1]
+            if d_total > 0:
+                pct_text = f"{round(100 * d_busy / d_total)}%"
+        self._cpu_prev = current
+        text = f"CPU{pct_text}"
+        tip = f"CPU usage {pct_text}"
+        temp = self._read_cpu_temp()
+        if temp is not None:
+            text += f" {temp}°"
+            tip += f" · package {temp}°C"
+        self.cpu_chip.set_text(text)
+        self.cpu_chip.set_tooltip_text(tip)
+
+    def _read_cpu_temp(self):
+        try:
+            hwmon_root = "/sys/class/hwmon"
+            for entry in sorted(os.listdir(hwmon_root)):
+                base = os.path.join(hwmon_root, entry)
+                if self._read_text(os.path.join(base, "name")) != "coretemp":
+                    continue
+                fallback = ""
+                for name in sorted(os.listdir(base)):
+                    if not (name.startswith("temp") and name.endswith("_label")):
+                        continue
+                    label = self._read_text(os.path.join(base, name))
+                    raw = self._read_text(
+                        os.path.join(base, name[: -len("_label")] + "_input")
+                    )
+                    if not raw:
+                        continue
+                    if "Package" in label:
+                        return round(int(raw) / 1000)
+                    if not fallback:
+                        fallback = raw
+                if fallback:
+                    return round(int(fallback) / 1000)
+        except (OSError, ValueError):
+            pass
+        try:
+            thermal_root = "/sys/class/thermal"
+            for entry in sorted(os.listdir(thermal_root)):
+                if not entry.startswith("thermal_zone"):
+                    continue
+                base = os.path.join(thermal_root, entry)
+                if self._read_text(os.path.join(base, "type")) == "x86_pkg_temp":
+                    raw = self._read_text(os.path.join(base, "temp"))
+                    if raw:
+                        return round(int(raw) / 1000)
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def _scan_desktop_icons(self):
+        icons = {}
+        dirs = []
+        data_home = os.environ.get("XDG_DATA_HOME") or os.path.expanduser(
+            "~/.local/share"
+        )
+        dirs.append(os.path.join(data_home, "applications"))
+        data_dirs = os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share")
+        for base in data_dirs.split(":"):
+            if base:
+                dirs.append(os.path.join(base, "applications"))
+        for directory in dirs:
+            try:
+                entries = sorted(os.listdir(directory))
+            except OSError:
+                continue
+            for entry in entries:
+                if not entry.endswith(".desktop"):
+                    continue
+                fields = {}
+                try:
+                    with open(
+                        os.path.join(directory, entry), errors="ignore"
+                    ) as fh:
+                        for line in fh:
+                            line = line.strip()
+                            if "=" in line and not line.startswith("["):
+                                key, value = line.split("=", 1)
+                                fields[key.strip()] = value.strip()
+                except OSError:
+                    continue
+                icon = fields.get("Icon", "")
+                if not icon:
+                    continue
+                keys = [entry[: -len(".desktop")]]
+                if fields.get("StartupWMClass"):
+                    keys.append(fields["StartupWMClass"])
+                for token in fields.get("Exec", "").split():
+                    if token == "env" or ("=" in token and "/" not in token):
+                        continue
+                    prog = os.path.basename(token.strip('"'))
+                    if prog:
+                        keys.append(prog)
+                    break
+                for key in keys:
+                    icons.setdefault(key, icon)
+                    icons.setdefault(key.lower(), icon)
+        return icons
+
+    def _cap_pixbuf(self, pixbuf, max_size=20):
+        if pixbuf is None:
+            return None
+        width = pixbuf.get_width()
+        height = pixbuf.get_height()
+        largest = max(width, height)
+        if largest <= max_size:
+            return pixbuf
+        scale = max_size / largest
+        return pixbuf.scale_simple(
+            max(1, round(width * scale)),
+            max(1, round(height * scale)),
+            GdkPixbuf.InterpType.BILINEAR,
+        )
+
+    def _default_apps_image(self):
+        theme = Gtk.IconTheme.get_default()
+        for name in (
+            "view-app-grid-symbolic",
+            "view-app-grid",
+            "org.gnome.Application",
+        ):
+            try:
+                if theme.has_icon(name):
+                    return Gtk.Image.new_from_pixbuf(
+                        self._cap_pixbuf(theme.load_icon(name, 16, 0), 16)
+                    )
+            except Exception:
+                continue
+        image = Gtk.Image()
+        image.set_from_icon_name("application-x-executable", Gtk.IconSize.DND)
+        image.set_pixel_size(16)
+        return image
+
+    def _app_icon_image(self, cls, pretty):
+        if self._desktop_icons is None:
+            self._desktop_icons = self._scan_desktop_icons()
+        icons = self._desktop_icons
+        candidates = []
+        for cand in (icons.get(cls), icons.get(cls.lower())):
+            if cand:
+                candidates.append(cand)
+        candidates.extend([cls, cls.lower(), pretty.lower()])
+        lower_cls = cls.lower()
+        for key, icon in icons.items():
+            if len(key) >= 4 and key.lower() in lower_cls and icon not in candidates:
+                candidates.append(icon)
+                break
+        theme = Gtk.IconTheme.get_default()
+        for cand in candidates:
+            if not cand:
+                continue
+            try:
+                if os.path.isfile(cand):
+                    pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(
+                        cand, 20, 20, True
+                    )
+                    return Gtk.Image.new_from_pixbuf(
+                        self._cap_pixbuf(pixbuf, 20)
+                    )
+                if theme.has_icon(cand):
+                    return Gtk.Image.new_from_pixbuf(
+                        self._cap_pixbuf(theme.load_icon(cand, 20, 0), 20)
+                    )
+            except Exception:
+                continue
+        try:
+            return Gtk.Image.new_from_pixbuf(
+                self._cap_pixbuf(
+                    theme.load_icon("application-x-executable", 20, 0), 20
+                )
+            )
+        except Exception:
+            image = Gtk.Image()
+            image.set_from_icon_name("application-x-executable", Gtk.IconSize.DND)
+            image.set_pixel_size(20)
+            return image
+
+    def _make_app_entry(self, cls, pretty, pids, tooltip):
+        event_box = Gtk.EventBox()
+        event_box.set_visible_window(False)
+        event_box.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        event_box.set_tooltip_text(tooltip)
+        event_box.connect("realize", self._pointer_cursor)
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        image = self._app_icon_image(cls, pretty)
+        image.set_size_request(22, 22)
+        image.set_halign(Gtk.Align.CENTER)
+        inner.pack_start(image, False, False, 0)
+        name_label = Gtk.Label(label=pretty)
+        name_label.get_style_context().add_class("chip")
+        name_label.set_halign(Gtk.Align.CENTER)
+        name_label.set_no_show_all(True)
+        if cls in self._apps_name_shown:
+            name_label.show()
+        else:
+            name_label.hide()
+        inner.pack_start(name_label, False, False, 0)
+        event_box.add(inner)
+        event_box.connect(
+            "button-press-event",
+            self._on_app_button,
+            cls,
+            pretty,
+            list(pids),
+        )
+        self._app_entries[cls] = {
+            "widget": event_box,
+            "name": name_label,
+            "pids": list(pids),
+        }
+        return event_box
+
+    def _on_apps_btn_click(self, _widget, event):
+        if event.button != 1:
+            return False
+        if self.apps_panel.get_visible():
+            self.apps_panel.hide()
+            self._apps_name_shown = set()
+            for entry in self._app_entries.values():
+                entry["name"].hide()
+        else:
+            self.apps_panel.show()
+            self.apps_icon_row.show_all()
+        GLib.idle_add(self._resize_expanded)
+        return True
+
+    def _on_app_button(self, _widget, event, cls, pretty, pids):
+        if event.button == 1:
+            entry = self._app_entries.get(cls)
+            if entry:
+                now_visible = not entry["name"].get_visible()
+                for other_cls, other in self._app_entries.items():
+                    other["name"].set_visible(
+                        now_visible and other_cls == cls
+                    )
+                self._apps_name_shown = {cls} if now_visible else set()
+                GLib.idle_add(self._resize_expanded)
+            return True
+        if event.button == 3:
+            menu = Gtk.Menu()
+            item = Gtk.MenuItem(label=f"Close {pretty}")
+            item.connect(
+                "activate", lambda *_: self._close_app(list(pids))
+            )
+            menu.append(item)
+            menu.show_all()
+            menu.popup_at_widget(
+                _widget,
+                Gdk.Gravity.SOUTH_WEST,
+                Gdk.Gravity.NORTH_WEST,
+                event if isinstance(event, Gdk.Event) else None,
+            )
+            return True
+        return False
+
+    def _close_app(self, pids):
+        for pid in sorted(set(pids)):
+            if pid and pid > 1:
+                spawn_cmd(["kill", str(pid)])
+        GLib.timeout_add(600, self._refresh_apps)
+
+    def _refresh_apps(self):
+        self._poll_apps()
+        return False
+
+    def _poll_apps(self):
+        pretty = {
+            "brave-browser": "Brave",
+            "discord": "Discord",
+            "kitty": "Terminal",
+            "com-opentune-desktop-MainKt": "OpenTune",
+            "code": "VS Code",
+            "org.gnome.Nautilus": "Files",
+            "nautilus": "Files",
+            "steam": "Steam",
+        }
+        rc, out, _err = run_cmd(["hyprctl", "-j", "activewindow"], timeout=1.0)
+        active_ws = None
+        if rc == 0 and out:
+            try:
+                active_ws = json.loads(out).get("workspace", {}).get("id")
+            except (ValueError, AttributeError):
+                active_ws = None
+        rc, out, _err = run_cmd(["hyprctl", "-j", "clients"], timeout=1.0)
+        if rc != 0 or not out:
+            return
+        try:
+            clients = json.loads(out)
+        except ValueError:
+            return
+        groups = {}
+        for client in clients:
+            ws = client.get("workspace", {}).get("id")
+            if active_ws is not None and ws == active_ws:
+                continue
+            cls = client.get("class") or "?"
+            title = client.get("title") or ""
+            group = groups.setdefault(
+                cls,
+                {
+                    "pretty": pretty.get(cls) or cls.rsplit(".", 1)[-1] or cls,
+                    "pids": [],
+                    "wss": [],
+                    "details": [],
+                },
+            )
+            if client.get("pid"):
+                group["pids"].append(client["pid"])
+            group["wss"].append(ws)
+            group["details"].append(f"ws {ws} — {title}")
+        for cls, group in groups.items():
+            entry = self._app_entries.get(cls)
+            if entry:
+                entry["widget"].set_tooltip_text(
+                    group["pretty"]
+                    + "\n"
+                    + "\n".join(group["details"])
+                    + "\nClick: show name · Right-click: close"
+                )
+        self.apps_count.set_text(str(len(groups)))
+        self.apps_btn.set_tooltip_text(
+            f"Background apps ({len(groups)}) — click to show"
+        )
+        signature = tuple(
+            (
+                cls,
+                tuple(sorted(set(group["pids"]))),
+                tuple(sorted(set(group["wss"])) ),
+            )
+            for cls, group in groups.items()
+        )
+        if signature == self._apps_signature:
+            return
+        self._apps_signature = signature
+        for child in list(self.apps_icon_row.get_children()):
+            child.destroy()
+        self._app_entries = {}
+        if not groups:
+            empty = Gtk.Label(label="▦ none")
+            empty.get_style_context().add_class("chip")
+            empty.set_tooltip_text("No background apps")
+            self.apps_icon_row.pack_start(empty, False, False, 0)
+        else:
+            for cls, group in groups.items():
+                tooltip = (
+                    group["pretty"]
+                    + "\n"
+                    + "\n".join(group["details"])
+                    + "\nClick: show name · Right-click: close"
+                )
+                self.apps_icon_row.pack_start(
+                    self._make_app_entry(
+                        cls, group["pretty"], group["pids"], tooltip
+                    ),
+                    False,
+                    False,
+                    0,
+                )
+        self.apps_icon_row.show_all()
+        GLib.idle_add(self._resize_expanded)
+
+    def _poll_gpu_async(self):
+        if self._gpu_busy:
+            return
+        self._gpu_busy = True
+
+        def work():
+            rc, out, _err = run_cmd(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=utilization.gpu,temperature.gpu",
+                    "--format=csv,noheader,nounits",
+                ],
+                timeout=3.0,
+            )
+            GLib.idle_add(self._set_gpu, rc, out)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _set_gpu(self, rc, out):
+        self._gpu_busy = False
+        text = "GPU --%"
+        tip = "GPU usage unavailable"
+        if rc == 0 and out:
+            first = out.splitlines()[0] if out.splitlines() else ""
+            parts = [p.strip() for p in first.split(",")]
+            if len(parts) >= 2:
+                try:
+                    util = int(parts[0])
+                    temp = int(parts[1])
+                except ValueError:
+                    util = temp = None
+                if util is not None:
+                    text = f"GPU{util}% {temp}°"
+                    tip = f"GPU usage {util}% · {temp}°C"
+        self.gpu_chip.set_text(text)
+        self.gpu_chip.set_tooltip_text(tip)
+        return False
+
+    def _poll_eye(self):
+        rc, _out, _err = run_cmd(["pgrep", "-x", "hyprsunset"], timeout=0.5)
+        on = rc == 0
+        self.eye_on = on
+        ctx = self.eye_btn.get_style_context()
+        if on:
+            ctx.add_class("eye-on")
+            self.eye_btn.set_tooltip_text(
+                "Eye protection · on (click to turn off)"
+            )
+        else:
+            ctx.remove_class("eye-on")
+            self.eye_btn.set_tooltip_text(
+                "Eye protection · off (click to turn on)"
+            )
+        return True
+
     def _poll_volume(self):
         rc, out, _err = run_cmd(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
         if rc != 0 or not out:
@@ -770,6 +1912,9 @@ class DynamicIsland:
         pct = round(value * 100)
         icon = "󰝟" if muted else "󰕾"
         self.volume_chip.set_text(f"{icon} {pct}%")
+        self._volume_sync = True
+        self.volume_scale.set_value(pct)
+        self._volume_sync = False
 
         # Volume changes never expand the island.
         self.prev_volume = pct
@@ -816,7 +1961,8 @@ class DynamicIsland:
             self.collapsed_notif.set_text("󰂚")
 
         if count == 0:
-            self.notif_box.hide()
+            if not self.send_active:
+                self.notif_box.hide()
 
         if (
             self.prev_notif is not None
@@ -929,9 +2075,15 @@ class DynamicIsland:
     def _show_notification(self, app_name, summary, body, icon):
         if not self.notif_monitor_ready or self.dnd:
             return False
-        app_name = strip_markup(app_name)
-        summary = strip_markup(summary)
-        body = strip_markup(body)
+        app_name = " ".join(strip_markup(app_name).split())
+        summary = " ".join(strip_markup(summary).split())
+        body = " ".join(strip_markup(body).split())
+        if len(app_name) > 24:
+            app_name = app_name[:23] + "…"
+        if len(summary) > 42:
+            summary = summary[:41] + "…"
+        if len(body) > 100:
+            body = body[:99] + "…"
         self.notif_app.set_text(app_name)
         self.notif_app.set_visible(bool(app_name))
         self.notif_title.set_text(summary or "Notification")
@@ -956,7 +2108,7 @@ class DynamicIsland:
             if rc != 0 or not out:
                 return
             data = json.loads(out)
-            text = " ".join(str(data.get("text", "")).split())
+            text = " ".join(str(data.get("text", "")).split())[:16]
             if text:
                 GLib.idle_add(self._set_weather, text)
         except Exception:  # noqa: BLE001

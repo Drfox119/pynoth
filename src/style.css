@@ -22,7 +22,7 @@
     background-color: rgba(18, 18, 24, 0.92);
     border-radius: 22px;
     border: 1px solid rgba(191, 107, 166, 0.65);
-    padding: 10px 16px 10px 16px;
+    padding: 4px 10px 4px 10px;
 }
 
 .clock {
@@ -73,6 +73,33 @@ button {
     color: #f38ba8;
 }
 
+.ssh-dot {
+    color: #a6e3a1;
+    font-size: 7pt;
+}
+
+.eye-on {
+    color: #fab387;
+    background-color: rgba(250, 179, 135, 0.18);
+}
+
+.volume-slider {
+    min-height: 20px;
+}
+
+.volume-slider trough {
+    background-color: rgba(166, 173, 200, 0.25);
+    border-radius: 999px;
+    min-height: 4px;
+}
+
+.volume-slider slider {
+    background-color: #cdd6f4;
+    border-radius: 999px;
+    min-width: 12px;
+    min-height: 12px;
+}
+
 .notif-card {
     background-color: rgba(137, 180, 250, 0.12);
     border-radius: 10px;
@@ -92,4 +119,28 @@ button {
 .notif-body {
     color: #bac2de;
     font-size: 9pt;
+}
+
+.send-header {
+    color: #cdd6f4;
+    font-size: 10pt;
+}
+
+.send-status {
+    color: #a6adc8;
+    font-size: 9pt;
+}
+
+.send-device {
+    background-color: rgba(137, 180, 250, 0.14);
+    color: #cdd6f4;
+    border: none;
+    border-radius: 10px;
+    padding: 6px 10px;
+    font-size: 9.5pt;
+}
+
+.send-device:hover {
+    background-color: rgba(137, 180, 250, 0.28);
+    color: #f5c2e7;
 }

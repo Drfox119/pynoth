@@ -9,13 +9,22 @@ overlay at the top center of the screen. It shows:
 - album art cached in ~/.cache/pynoth
 - volume from wpctl
 - notifications from the D-Bus notification monitor / swaync
+- drag-and-drop Bluetooth file sending
+
+Bluetooth file sending
+----------------------
+
+Drag files onto the notch. It lists paired Bluetooth devices; pick one to
+send over OBEX Object Push. This requires blueman (blueman-sendto) and
+bluez-obexd, which are recommended by this package.
+
 
 Getting started
 ---------------
 
 Install with:
 
-    sudo apt install ./pynoth_1.0.0-1_all.deb
+    sudo apt install ./pynoth_1.1.2-1_all.deb
 
 Then add this line to your Hyprland config:
 
